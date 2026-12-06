@@ -32,8 +32,8 @@ Documentation = "https://github.com/xinxuxin/keystone-bench/blob/main/docs/DATA_
 Changelog = "https://github.com/xinxuxin/keystone-bench/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-inspect = ["inspect-ai>=0.3.100"]
-dev = ["pytest>=8", "numpy>=1.26", "scipy>=1.11", "statsmodels>=0.14", "inspect-ai>=0.3.100"]
+inspect = ["inspect-ai>=0.3.100", "agent-client-protocol<1"]
+dev = ["pytest>=8", "numpy>=1.26", "scipy>=1.11", "statsmodels>=0.14", "inspect-ai>=0.3.100", "agent-client-protocol<1"]
 
 [project.scripts]
 keystone = "keystone.cli:main"

@@ -2,6 +2,8 @@
 
 ## 0.7.1
 
+- Packaging: the `inspect` and `dev` extras require `agent-client-protocol<1`. Release 1.0 of that package removed `acp.helpers`, which current `inspect-ai` still imports, so a fresh install failed at import.
+
 - `keystone audit` reports all seven checks from the paper. It adds held-out robustness across three judge vendors
   with own-vendor exclusion, rubric inapplicability against control shares, and held-out intervention benefit
   and cost. The vendor panel applies BH-adjusted C1 to `conflicting_evidence`. A detected effect on any
