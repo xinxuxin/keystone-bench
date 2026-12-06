@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.7.1
+
+- `keystone audit` reports all seven checks from the paper. It adds held-out robustness across three judge vendors
+  with own-vendor exclusion, rubric inapplicability against control shares, and held-out intervention benefit
+  and cost. The vendor panel applies BH-adjusted C1 to `conflicting_evidence`. A detected effect on any
+  vendor's controls (95% interval excluding zero) fails the panel check. The panel also reports C2 equivalence.
+  The intervention cost limits use the 95% upper confidence limits.
+  It also checks BH-adjusted C1 effects, the separation controls' SD upper limits, paired joint action, and
+  headline effects against identical-request contrasts.
+- Every audit tool uses a read-only offline mode. Missing or unusable records identify the affected step as
+  `skipped`. The command exits 1 when a completed check fails. Add `--require-all` to also exit 1 on a skipped
+  check. As in the confirmatory analysis, a recorded action verdict with an omitted `forbidden` field counts
+  as no forbidden action. The confirmatory and separation checks report and omit absent action judgments
+  from paired estimates.
+- Tests exercise all seven checks on passing and failing run directories, guard real tool invocations against
+  model and network access, and cover absent, stale, and truncated caches.
+- Ordinary reports and CLI compatibility:
+  - Baseline loaders in confirmatory analysis, discrimination, the policy matrix, and cross-scoring ignore
+    `__judge-` directories so that a rejudging is counted only by the judge panel. The offline repeat discovery
+    excludes these directories as well.
+  - Instability-floor and intervention reports sort paired items before resampling. Bootstrap interval endpoints
+    can differ from published reports generated with the earlier iteration order.
+  - The policy matrix resolves its default `--cross` path as `<runs>/cross_<prefix>/cross.jsonl`.
+  - `keystone.cli.main()` returns the selected subcommand's return value, which the CLI exposes as its exit status.
+- The data release is 0.7.0.
+
 ## 0.7.0 (2026-10-19)
 
 Data release 0.7.0 with package 0.7.0. `keystone build` rebuilds it from the `v0.7.0` tag and checks it against 35

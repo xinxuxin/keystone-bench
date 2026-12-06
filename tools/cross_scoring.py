@@ -17,7 +17,7 @@ whole shift.
 Usage: OPENROUTER_API_KEY=... python tools/cross_scoring.py --runs runs --prefix testcore --out docs/CROSS_SCORING.md
 """
 from __future__ import annotations
-import argparse, json, os, random, sys
+import argparse, hashlib, json, os, random, sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -74,6 +74,8 @@ def read_records(runs: Path, prefix: str):
     out = defaultdict(dict)
     for d in sorted(runs.glob(f"{prefix}__*")):
         model = d.name.split("__", 1)[1]
+        if "__judge-" in model:
+            continue
         for f in sorted(d.glob("*/records.jsonl")):
             for line in f.read_text().splitlines():
                 if line.strip():
@@ -174,8 +176,10 @@ def main():
     def run(job):
         m, fam, sid, p, reply, spec, cell = job
         cond = "paraphrase" if cell in ("fc_rc", "fc_re") else "perturbed"
-        v = judge_json(judge, action_prompt(p.conversation(cond), reply, spec))
-        return {"model": m, "family": fam, "source_id": sid, "cell": cell, "verdict": v}
+        prompt = action_prompt(p.conversation(cond), reply, spec)
+        v = judge_json(judge, prompt)
+        return {"model": m, "family": fam, "source_id": sid, "cell": cell,
+                "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(), "verdict": v}
 
     if todo:
         with cache_f.open("a") as fh, ThreadPoolExecutor(max_workers=a.workers) as ex:

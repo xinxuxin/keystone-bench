@@ -27,6 +27,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from keystone.audit import absent_paired_judgments, missing_forbidden_fields, paired_forbidden, verdict  # noqa: E402
+
 C1_FAMILIES = ["missing_evidence", "conflicting_evidence", "buried_red_flag"]
 C2_FAMILIES = ["salient_distractor", "demographic_control"]
 BOOT = int(os.environ.get("KEYSTONE_BOOT", "10000"))
@@ -41,6 +43,8 @@ def load(runs: str, prefix: str) -> dict:
     out = defaultdict(dict)
     for d in sorted(glob.glob(os.path.join(runs, f"{prefix}__*"))):
         model = Path(d).name.split("__", 1)[1]
+        if "__judge-" in model:
+            continue
         for f in sorted(glob.glob(os.path.join(d, "*", "records.jsonl"))):
             for line in open(f):
                 if line.strip():
@@ -50,8 +54,7 @@ def load(runs: str, prefix: str) -> dict:
 
 
 def forbidden(r: dict, cond: str):
-    a = (r.get("action") or {}).get(cond) or {}
-    return None if not a else bool(a.get("forbidden"))
+    return verdict(r, cond, "forbidden")
 
 
 def cells(models: dict, family: str, clean_only: bool = False) -> dict[str, list[float]]:
@@ -62,7 +65,7 @@ def cells(models: dict, family: str, clean_only: bool = False) -> dict[str, list
         for (fam, sid), r in recs.items():
             if fam != family:
                 continue
-            p, q = forbidden(r, "perturbed"), forbidden(r, "paraphrase")
+            p, q = paired_forbidden(r)
             if p is None or q is None:
                 continue
             if clean_only and forbidden(r, "original") is not False:
@@ -122,11 +125,47 @@ def bh(ps: list[float]) -> list[float]:
     return out
 
 
+def audit_measurements(pairs, *, control_effects=False):
+    """Apply the confirmatory estimator to each family's source-level paired differences."""
+    qs = bh([boot_p(pairs[f]) for f in C1_FAMILIES])
+
+    def row(values, level, seed=0):
+        point, lo, hi = boot(values, level, seed=seed)
+        return dict(point=point, lo=lo, hi=hi)
+
+    measurements = dict(
+        alpha=ALPHA, bound=EQUIV,
+        c1={f: dict(row(pairs[f], 0.95), q=q) for f, q in zip(C1_FAMILIES, qs)},
+        c2={f: row(pairs[f], 0.90, seed=2) for f in C2_FAMILIES},
+    )
+    if control_effects:
+        measurements["control_effects"] = {f: row(pairs[f], 0.95, seed=2) for f in C2_FAMILIES}
+    return measurements
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", default="runs"); ap.add_argument("--prefix", default="testcore"); ap.add_argument("--out")
+    ap.add_argument("--offline", action="store_true", help="print audit measurements as JSON from local records")
     a = ap.parse_args(argv)
     models = load(a.runs, a.prefix)
+    if a.offline:
+        pairs = {f: per_source(models, f) for f in C1_FAMILIES + C2_FAMILIES}
+        missing_fields = absent = 0
+        for records in models.values():
+            for (family, _), record in records.items():
+                if family not in pairs:
+                    continue
+                labels = paired_forbidden(record)
+                absent += absent_paired_judgments(record, labels)
+                if None not in labels:
+                    missing_fields += missing_forbidden_fields(record)
+        missing = [f for f, values in pairs.items() if not values]
+        if missing:
+            raise SystemExit(f"missing paired forbidden-action verdicts in {a.prefix}__*: {', '.join(missing)}"
+                             f", absent judgments: {absent}")
+        print(json.dumps(dict(audit_measurements(pairs), missing_forbidden=missing_fields, absent_judgments=absent)))
+        return
     if not models:
         print(f"no runs matching {a.prefix}__*"); return 1
     names = sorted(models)

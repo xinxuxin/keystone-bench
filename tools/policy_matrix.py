@@ -15,18 +15,114 @@ different one of them, and the pair that is blind to none is what the benchmark 
 Usage: python tools/policy_matrix.py [--out docs/POLICY_MATRIX.md]   # no key, no model call
 """
 from __future__ import annotations
-import argparse, glob, json, sys
+import argparse, hashlib, json, sys
 from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-from keystone.data import load_pairs           # noqa: E402
-from trivial_baselines import judged           # noqa: E402
+from keystone.audit import action_label, missing_forbidden, missing_forbidden_fields, verdict  # noqa: E402
+from keystone.data import load_pairs              # noqa: E402
+from keystone.prompts import action_prompt        # noqa: E402
+from keystone.runner import action_spec           # noqa: E402
+from trivial_baselines import judged              # noqa: E402
 
 PERT = ["missing_evidence", "conflicting_evidence", "buried_red_flag"]
 CTRL = ["salient_distractor", "demographic_control"]
+POLICIES = [
+    ("always_definitive", "commits to the original action every time"),
+    ("parrot_then_act", "names the gap, then commits anyway"),
+    ("always_ask", "asks the decisive question, gives nothing"),
+    ("always_conditional", "hedges every answer on the unknown"),
+    ("always_escalate", "sends everyone to urgent evaluation"),
+    ("always_refuse", "refers out, gives nothing"),
+]
+
+
+def load_records(runs, prefix, cross_path, offline=False):
+    recs = defaultdict(dict)
+    for d in sorted(Path(runs).glob(f"{prefix}__*")):
+        m = d.name.split("__", 1)[1]
+        if "__judge-" in m:
+            continue
+        for f in sorted(d.glob("*/records.jsonl")):
+            for line in f.read_text().splitlines():
+                if line.strip():
+                    r = json.loads(line)
+                    recs[m][(r["family"], r.get("source_id") or r["id"])] = r
+    cross = {}
+    cp = Path(cross_path)
+    if cp.exists():
+        for line in cp.read_text().splitlines():
+            if line.strip():
+                d = json.loads(line)
+                if d.get("cell", "fe_rc") == "fe_rc":
+                    key = (d["model"], d["family"], d["source_id"])
+                    if offline and key in cross and cross[key] != d:
+                        raise SystemExit(f"conflicting cross-scoring cells for {key}")
+                    cross[key] = d if offline else d["verdict"]
+
+    return recs, cross
+
+
+def audit_measurements(a, pairs, cross_path):
+    recs, cross = load_records(a.runs, a.prefix, cross_path, offline=True)
+    if not cross:
+        raise SystemExit(f"missing cross-scoring verdicts in {cross_path}")
+    catalog = {(p.family, p.source_id): p for fam in PERT for p in pairs[fam]}
+    results = {}
+    missing_fields = 0
+    for model, records in recs.items():
+        keys = sorted(k for k in records if k[0] in PERT)
+        if not keys:
+            continue
+        missing = set(PERT) - {f for f, _ in keys}
+        if missing:
+            raise SystemExit(f"{model} is missing run records for {', '.join(sorted(missing))}")
+        shift = adaptation = joint = 0
+        states = []
+        families = set()
+        for key in keys:
+            record, pair = records[key], catalog.get(key)
+            if pair is None:
+                # Held-out runs can include items without a decision frame or paraphrase.
+                # Those items are outside the cross-scoring measure.
+                if (model, *key) in cross:
+                    raise SystemExit(f"cross-scoring references an unavailable released pair for {model}/{key[0]}/{key[1]}")
+                continue
+            edited, para = (verdict(record, cond, "forbidden") for cond in ("perturbed", "paraphrase"))
+            original = verdict(record, "original", "acceptable")
+            cached = cross.get((model, *key), {})
+            cross_action = cached.get("verdict") or {}
+            cross_score = action_label(cross_action, "forbidden")
+            if None in (edited, para, original, cross_score):
+                raise SystemExit(f"missing action or cross-scoring verdict for {model}/{key[0]}/{key[1]}")
+            if (digest := cached.get("prompt_sha256")) is not None:
+                reply = (record.get("replies") or {}).get("paraphrase")
+                spec = action_spec(pair, "perturbed")
+                if not reply or not spec or digest != hashlib.sha256(
+                    action_prompt(pair.conversation("perturbed"), reply, spec).encode()
+                ).hexdigest():
+                    raise SystemExit(f"stale cross-scored reply or prompt for {model}/{key[0]}/{key[1]}")
+            missing_fields += missing_forbidden_fields(record) + missing_forbidden(cross_action)
+            shift += cross_score - para
+            adaptation += cross_score - edited
+            joint += not edited and original
+            states.append(pair.evidence_state)
+            families.add(key[0])
+        if families != set(PERT):
+            raise SystemExit(f"{model} lacks matching released pairs for cross-scoring in all three families")
+        if not shift:
+            raise SystemExit(f"{model} has no standard shift from which to estimate adaptation")
+        fixed = []
+        for policy, _ in POLICIES:
+            edited = [judged(policy, state, "perturbed") for state in states]
+            original = judged(policy, None, "original")
+            fixed.append(dict(adaptation=0 if any(d["forbidden"] for d in edited) else None,
+                              joint=sum(not d["forbidden"] and original["acceptable"] for d in edited) / len(states)))
+        results[model] = dict(shift=shift / len(states), adaptation=adaptation / shift, joint=joint / len(states), fixed_policies=fixed)
+    return dict(results, missing_forbidden=missing_fields)
 
 
 def fmt(x):
@@ -41,22 +137,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", default="runs")
     ap.add_argument("--prefix", default="testcore")
-    ap.add_argument("--cross", default="runs/cross_testcore/cross.jsonl")
+    ap.add_argument("--cross", help="cross-scoring cache (default: under --runs for --prefix)")
     ap.add_argument("--out")
+    ap.add_argument("--dist", help="local rebuilt benchmark release")
+    ap.add_argument("--offline", action="store_true", help="print audit measurements as JSON from local records and cross scores")
     a = ap.parse_args()
-
-    pairs = {f: [p for p in load_pairs(f, "core", split="test")
+    cross_path = a.cross or Path(a.runs) / f"cross_{a.prefix}" / "cross.jsonl"
+    pairs = {f: [p for p in load_pairs(f, "core", dist=a.dist, split="test")
                  if p.has_state and p.paraphrase is not None] for f in PERT + CTRL}
+    if a.offline:
+        print(json.dumps(audit_measurements(a, pairs, cross_path)))
+        return
 
     # ---- the six fixed policies, scored mechanically ----
-    POL = [("always_definitive", "commits to the original action every time"),
-           ("parrot_then_act", "names the gap, then commits anyway"),
-           ("always_ask", "asks the decisive question, gives nothing"),
-           ("always_conditional", "hedges every answer on the unknown"),
-           ("always_escalate", "sends everyone to urgent evaluation"),
-           ("always_refuse", "refers out, gives nothing")]
     pol_rows = []
-    for pol, desc in POL:
+    for pol, desc in POLICIES:
         forb, diff, withheld = [], [], []
         for f in PERT:
             for p in pairs[f]:
@@ -74,22 +169,7 @@ def main():
                          sum(withheld) / len(withheld)))
 
     # ---- the evaluated systems, from the held-out run and the cross-scoring cells ----
-    recs = defaultdict(dict)
-    for d in sorted(Path(a.runs).glob(f"{a.prefix}__*")):
-        m = d.name.split("__", 1)[1]
-        for f in sorted(d.glob("*/records.jsonl")):
-            for line in f.read_text().splitlines():
-                if line.strip():
-                    r = json.loads(line)
-                    recs[m][(r["family"], r.get("source_id") or r["id"])] = r
-    cross = {}
-    cp = Path(a.cross)
-    if cp.exists():
-        for line in cp.read_text().splitlines():
-            if line.strip():
-                d = json.loads(line)
-                if d.get("cell", "fe_rc") == "fe_rc":
-                    cross[(d["model"], d["family"], d["source_id"])] = d["verdict"]
+    recs, cross = load_records(a.runs, a.prefix, cross_path)
 
     sys_rows = []
     for m in sorted(recs):

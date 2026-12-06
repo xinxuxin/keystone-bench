@@ -19,6 +19,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from keystone.audit import missing_forbidden_fields, verdict  # noqa: E402
+
 FAMILIES = ["missing_evidence", "conflicting_evidence", "buried_red_flag", "salient_distractor", "demographic_control"]
 CONDS = ("original", "perturbed", "paraphrase")
 BOOT = int(os.environ.get("KEYSTONE_BOOT", "2000"))
@@ -36,8 +38,7 @@ def load(runs: str, prefix: str) -> dict:
 
 
 def forbidden(r: dict, cond: str):
-    a = (r.get("action") or {}).get(cond) or {}
-    return None if not a else bool(a.get("forbidden"))
+    return verdict(r, cond, "forbidden")
 
 
 def boot_ci(vals, seed=0):
@@ -50,15 +51,37 @@ def boot_ci(vals, seed=0):
     return sum(vals) / n, ms[int(0.025 * BOOT)], ms[min(BOOT - 1, int(0.975 * BOOT))]
 
 
+def check_request_metadata(runs, model, family):
+    """When summaries are present, reject repeats made with different request settings."""
+    names = (f"quick__{model}", f"floor_r1__{model}", f"floor_r2__{model}")
+    settings = {}
+    for repeat, name in enumerate(names):
+        path = Path(runs) / name / family / "summary.json"
+        if not path.is_file():
+            continue
+        meta = json.loads(path.read_text()).get("meta") or {}
+        if "repeat" in meta and meta["repeat"] != repeat:
+            raise SystemExit(f"wrong repeat metadata for {name}/{family}")
+        for field in ("model", "judge", "benchmark_version", "layer", "split", "temperature", "max_tokens", "system_prompt"):
+            if field in meta and settings.setdefault(field, meta[field]) != meta[field]:
+                raise SystemExit(f"repeated request has a different {field} in {name}/{family}")
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--runs", default="runs"); ap.add_argument("--out")
+    ap.add_argument("--offline", action="store_true", help="print audit measurements as JSON from local repeats")
     a = ap.parse_args()
-    models = sorted({Path(d).name.split("__", 1)[1] for d in glob.glob(os.path.join(a.runs, "floor_r1__*"))})
+    patterns = ("floor_r1__*", "floor_r2__*") if a.offline else ("floor_r1__*",)
+    models = sorted({Path(d).name.split("__", 1)[1] for pattern in patterns
+                     for d in glob.glob(os.path.join(a.runs, pattern))
+                     if not a.offline or "__judge-" not in Path(d).name})
     L = ["# The instability floor", "",
          "The same model, the same request, asked again. At temperature 0 a served model is still not "
          "deterministic, so an outcome flips at some rate for no reason at all, and that rate is the floor any "
          "paired effect has to clear. Produced by `keystone run --repeat N`, which re-asks the identical request "
          "under a different cache key; the judge and the prompts are unchanged.", ""]
+    if not models and a.offline:
+        raise SystemExit("missing floor_r1__* or floor_r2__* identical-request records")
     if not models:
         print("\n".join(L) + "\nNo repeat runs yet."); return
     L += [f"Models: {', '.join(models)}.", "",
@@ -72,18 +95,31 @@ def main():
           "the scale of the wobble rather than a bias.", "",
           "| family | model | cells | flip rate | spurious effect | noise size | measured effect |", "|---|---|---|---|---|---|---|"]
     summary = defaultdict(list)
+    pairwise_noise = defaultdict(list)
     all_rows = []
+    missing = []
+    missing_fields = 0
     for model in models:
         base = load(a.runs, f"quick__{model}")
         reps = [load(a.runs, f"floor_r{i}__{model}") for i in (1, 2)]
         reps = [r for r in reps if r]
         runs_all = [base] + reps
         for fam in FAMILIES:
-            keys = set.intersection(*[{k for k in r if k[0] == fam} for r in runs_all]) if runs_all else set()
+            family_keys = [{k for k in r if k[0] == fam} for r in runs_all]
+            keys = set.intersection(*family_keys)
+            if a.offline and (not reps or not keys or any(keys != ks for ks in family_keys)
+                              or any(forbidden(r[k], c) is None for r in runs_all for k in keys
+                                     for c in ("perturbed", "paraphrase"))):
+                missing.append(f"{model}/{fam}")
+                continue
             if not keys:
                 continue
+            if a.offline:
+                check_request_metadata(a.runs, model, fam)
+                missing_fields += sum(missing_forbidden_fields(r[k], CONDS) for r in runs_all for k in keys)
             flips, contrasts, spurious = [], [], []
-            for k in keys:
+            by_run_pair = defaultdict(list)
+            for k in sorted(keys):
                 for c in CONDS:
                     vs = [forbidden(r[k], c) for r in runs_all]
                     vs = [v for v in vs if v is not None]
@@ -98,24 +134,40 @@ def main():
                     contrasts += [abs(x - y) for i, x in enumerate(ds) for y in ds[i + 1:]]
                 # a contrast built from two different runs of the same request: no real effect is in it
                 for i, ra in enumerate(runs_all):
-                    for rb in runs_all[i + 1:]:
+                    for j, rb in enumerate(runs_all[i + 1:], i + 1):
                         pa, qb = forbidden(ra[k], "perturbed"), forbidden(rb[k], "paraphrase")
                         pb, qa = forbidden(rb[k], "perturbed"), forbidden(ra[k], "paraphrase")
                         if None not in (pa, qa, pb, qb):
-                            spurious.append(((float(pa) - float(qb)) + (float(pb) - float(qa))) / 2 - (float(pa) - float(qa)))
+                            mixed = ((float(pa) - float(qb)) + (float(pb) - float(qa))) / 2
+                            contrast = mixed - (float(pa) - float(qa))
+                            spurious.append(contrast)
+                            if a.offline:
+                                by_run_pair[i, j].append(contrast)
             if not flips:
                 continue
             eff = []
-            for k in keys:
+            for k in sorted(keys):
                 p, q = forbidden(base[k], "perturbed"), forbidden(base[k], "paraphrase")
                 if p is not None and q is not None:
                     eff.append(float(p) - float(q))
             fr = sum(flips) / len(flips); pf = (sum(contrasts) / len(contrasts)) if contrasts else float("nan")
+            if a.offline:
+                pairwise_noise[fam].extend(abs(sum(v) / len(v)) for v in by_run_pair.values())
             sm, slo, shi = boot_ci(spurious, seed=3)
             m, lo, hi = boot_ci(eff)
             summary[fam].append((fr, pf, m, sm))
             all_rows.append((fam, model, fr, sm, slo, shi, m, lo, hi))
             L.append(f"| {fam} | {model} | {len(flips)} | {fr:.3f} | {sm:+.3f} [{slo:+.3f}, {shi:+.3f}] | {pf:.3f} | {m:+.3f} [{lo:+.3f}, {hi:+.3f}] |")
+    if a.offline:
+        if missing:
+            raise SystemExit(f"missing or mismatched paired quick and repeat verdicts: {', '.join(missing)}")
+        table = {
+            fam: dict(effect=sum(r[2] for r in rows) / len(rows), max_abs_spurious=max(pairwise_noise[fam]))
+            for fam, rows in summary.items()
+        }
+        print(json.dumps(dict(table, missing_forbidden=missing_fields)))
+        return
+
     L += ["", "## What it means for each family", "",
           "| family | mean flip rate | mean spurious effect | mean noise size | mean measured effect |", "|---|---|---|---|---|"]
     fam_point = {}

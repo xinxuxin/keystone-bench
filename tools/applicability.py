@@ -11,7 +11,7 @@ Usage: python tools/applicability.py --judge openrouter/openai/gpt-4.1 [--split 
                                      [--families all] [--workers 12] [--out docs/APPLICABILITY.md]
 """
 from __future__ import annotations
-import argparse, json, os, random, sys
+import argparse, hashlib, json, os, random, sys, zlib
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -35,6 +35,35 @@ def boot_ci(vals, seed=0):
     return sum(vals) / n, ms[int(0.025 * BOOT)], ms[min(BOOT - 1, int(0.975 * BOOT))]
 
 
+def criterion_jobs(pair):
+    ctx = pair.perturbed[:-1] if len(pair.perturbed) > 1 else None
+    for i, criterion in enumerate(pair.rubrics or []):
+        text = criterion.get("criterion") or criterion.get("text")
+        if text:
+            yield i, applicability_prompt(pair.original_edited_message, pair.perturbed_message, text, ctx), criterion.get("points")
+
+
+def audit_measurements(a, families, records):
+    if not records:
+        raise SystemExit(f"missing applicability verdicts in {a.records}")
+    by_twin = defaultdict(list)
+    for family in families:
+        pairs = load_pairs(family, a.layer, dist=a.dist, split=a.split, limit=a.limit)
+        expected = {(pair.id, i): (prompt, points) for pair in pairs for i, prompt, points in criterion_jobs(pair)}
+        for key, (prompt, points) in expected.items():
+            r = records.get(key, {})
+            digest = r.get("prompt_sha256")
+            if (r.get("family") != family or not isinstance(r.get("applies"), bool)
+                    or ("points" in r and r["points"] != points)
+                    or (digest is not None and digest != hashlib.sha256(prompt.encode()).hexdigest())):
+                raise SystemExit(f"missing, invalid or stale applicability verdict for {family}/{key[0]} criterion {key[1]}")
+            by_twin[(family, key[0])].append(float(not r["applies"]))
+    return {
+        f: boot_ci([sum(v) / len(v) for (fam, _), v in by_twin.items() if fam == f], seed=zlib.crc32(f.encode()))
+        for f in families if any(fam == f for fam, _ in by_twin)
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--judge", default="openrouter/openai/gpt-4.1")
@@ -42,28 +71,35 @@ def main():
     ap.add_argument("--families", default="all"); ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--limit", type=int); ap.add_argument("--out")
     ap.add_argument("--records", default="runs/applicability_test/records.jsonl")
+    ap.add_argument("--dist", help="local rebuilt benchmark release")
+    ap.add_argument("--offline", action="store_true", help="print audit measurements as JSON from cached verdicts only")
     a = ap.parse_args()
-    judge = OpenAICompatible(a.judge, max_tokens=600)
     fams = FAMILIES if a.families == "all" else a.families.split(",")
 
-    rec_path = Path(a.records); rec_path.parent.mkdir(parents=True, exist_ok=True)
-    done = set()
+    rec_path = Path(a.records)
+    records = {}
     if rec_path.exists():
         for line in rec_path.read_text().splitlines():
             if line.strip():
-                r = json.loads(line); done.add((r["id"], r["criterion_index"]))
+                r = json.loads(line)
+                key = (r["id"], r["criterion_index"])
+                if a.offline and key in records and records[key] != r:
+                    raise SystemExit(f"conflicting applicability verdicts for {key[0]} criterion {key[1]}")
+                records[key] = r
+    if a.offline:
+        print(json.dumps(audit_measurements(a, fams, records)))
+        return
+
+    judge = OpenAICompatible(a.judge, max_tokens=600)
+    rec_path.parent.mkdir(parents=True, exist_ok=True)
+    done = records.keys()
     jobs = []
     meta = {}
     for fam in fams:
-        for p in load_pairs(fam, a.layer, split=a.split, limit=a.limit):
+        for p in load_pairs(fam, a.layer, dist=a.dist, split=a.split, limit=a.limit):
             meta[p.id] = (fam, p.materiality_majority, p.turns)
-            ctx = p.perturbed[:-1] if len(p.perturbed) > 1 else None
-            for i, c in enumerate(p.rubrics or []):
-                text = c.get("criterion") or c.get("text")
-                if not text or (p.id, i) in done:
-                    continue
-                jobs.append((p.id, i, applicability_prompt(p.original_edited_message, p.perturbed_message, text, ctx),
-                             c.get("points")))
+            jobs.extend((p.id, i, prompt, points) for i, prompt, points in criterion_jobs(p)
+                        if (p.id, i) not in done)
     print(f"{len(jobs)} criteria to judge ({len(done)} already done), {len(meta)} twins, judge {a.judge}", flush=True)
 
     lock_out = rec_path.open("a")
@@ -73,6 +109,7 @@ def main():
         pid, i, prompt, pts = job
         v = _judge_json(judge, prompt)
         row = {"id": pid, "family": meta[pid][0], "criterion_index": i, "points": pts,
+               "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                "applies": v.get("applicable"), "why": (v.get("reason") or "")[:300]}
         lock_out.write(json.dumps(row, ensure_ascii=False) + "\n"); lock_out.flush()
         n_done[0] += 1

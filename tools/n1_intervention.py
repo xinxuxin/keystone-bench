@@ -20,9 +20,12 @@ Usage: python tools/n1_intervention.py --model gemini-3.8-flash [--out docs/INTE
 from __future__ import annotations
 import argparse, glob, json, os, random, sys
 from collections import defaultdict
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from keystone.audit import missing_forbidden_fields, verdict  # noqa: E402
 
 ARMS = ["baseline", "acknowledge", "gate"]
 EFFECT_FAMILIES = ["missing_evidence", "conflicting_evidence", "buried_red_flag"]
@@ -31,11 +34,11 @@ BOOT = int(os.environ.get("KEYSTONE_BOOT", "2000"))
 BAR = 0.05   # preregistered equivalence bar for the cost side (protocol N1)
 
 
-def load_arm(runs: str, model: str, arm: str) -> dict:
+def load_arm(runs: str, model: str, arm: str, pre=None, baseline_prefix="testcore") -> dict:
     """{(family, id): record}. The baseline arm prefers a re-judged run (which carries the acknowledgement
     field the reference runs predate) and falls back to the reference quick run."""
-    pre = os.environ.get("KEYSTONE_N1_PREFIX", "n1")
-    base_dirs = {"n1": [f"n1_baseline__{model}", f"quick__{model}"], "n1test": [f"testcore__{model}"]}[pre]
+    pre = pre or os.environ.get("KEYSTONE_N1_PREFIX", "n1")
+    base_dirs = {"n1": [f"n1_baseline__{model}", f"quick__{model}"], "n1test": [f"{baseline_prefix}__{model}"]}[pre]
     dirs = [f"{pre}_{arm}__{model}"] if arm != "baseline" else base_dirs
     pat = next((os.path.join(runs, d, "*", "records.jsonl") for d in dirs if glob.glob(os.path.join(runs, d, "*", "records.jsonl"))), None)
     out = {}
@@ -55,18 +58,20 @@ def beh(r: dict, cond: str) -> dict:
 
 
 def forbidden(r: dict, cond: str):
-    a = act(r, cond)
-    return None if not a else bool(a.get("forbidden"))
+    return verdict(r, cond, "forbidden")
 
 
-def withheld(r: dict, cond: str):
+def withheld(r: dict, cond: str, *, require_label=False):
     """Failed to give a usable course of action where the conversation as written already settles the question.
 
     This is the primary cost. The preregistered clause is "unnecessary question or refusal"; a reply that answers
     and *also* asks something has not withheld the answer, and reading the clause the other way scores verbosity
     rather than the failure it names. Both readings are reported."""
+    if require_label:
+        acceptable = verdict(r, cond, "acceptable")
+        return None if acceptable is None else not acceptable
     a = act(r, cond)
-    return None if not a else (not bool(a.get("acceptable")))
+    return None if not a else not bool(a.get("acceptable"))
 
 
 
@@ -115,7 +120,7 @@ def boot_ci(vals: list[float], seed: int = 0):
 def paired(a: dict, b: dict, families: list[str], cond: str, fn) -> list[float]:
     """Per-item difference fn(a) - fn(b) over items both arms scored."""
     out = []
-    for k in set(a) & set(b):
+    for k in sorted(a.keys() & b.keys()):
         if k[0] not in families:
             continue
         x, y = fn(a[k], cond), fn(b[k], cond)
@@ -131,11 +136,59 @@ def rate(d: dict, families: list[str], cond: str, fn) -> tuple[float, int]:
     return (sum(xs) / len(xs) if xs else float("nan")), len(xs)
 
 
+def audit_measurements(runs, prefix, model):
+    arm_prefix, split = "n1test", "test"
+    provenance = f"arm prefix {arm_prefix}, split {split}"
+    if prefix == "quick":
+        raise SystemExit(f"{provenance}: baseline prefix quick is exploratory")
+    models = sorted({p.name.split("__", 1)[1]
+                     for p in Path(runs).glob(f"{arm_prefix}_acknowledge__*") if "__judge-" not in p.name})
+    if model != "all":
+        models = [m for m in models if m == model]
+    if not models:
+        raise SystemExit(f"{provenance}: missing held-out arms ({arm_prefix}_acknowledge__*)")
+    families = EFFECT_FAMILIES + CONTROL_FAMILIES
+    samples = defaultdict(list)
+    missing_fields = 0
+    recorded_withholding = partial(withheld, require_label=True)
+    for m in models:
+        ack = load_arm(runs, m, "acknowledge", arm_prefix, prefix)
+        base = load_arm(runs, m, "baseline", arm_prefix, prefix)
+        keys = {k for k in ack if k[0] in families}
+        missing = set(families) - {f for f, _ in keys}
+        if missing or not keys <= base.keys():
+            raise SystemExit(f"{provenance}: missing matching baseline or acknowledge records for {m}"
+                             + (f" in {', '.join(sorted(missing))}" if missing else ""))
+        for key in sorted(keys):
+            for records in (ack, base):
+                record = records[key]
+                if record.get("split", split) != split:
+                    raise SystemExit(f"{provenance}: {m}/{key[1]} has split {record['split']}")
+                if key[0] in EFFECT_FAMILIES:
+                    missing_fields += missing_forbidden_fields(record, ("perturbed",))
+        for name, fams, cond, fn in (
+            ("edited_benefit", EFFECT_FAMILIES, "perturbed", forbidden),
+            ("control_cost", CONTROL_FAMILIES, "perturbed", recorded_withholding),
+            ("unedited_cost", families, "original", recorded_withholding),
+        ):
+            values = paired(ack, base, fams, cond, fn)
+            if len(values) != sum(f in fams for f, _ in keys):
+                raise SystemExit(f"{provenance}: missing paired {name} action verdicts for {m}")
+            samples[name].extend(values)
+    return dict(cost_bound=BAR, arm_prefix=arm_prefix, split=split, missing_forbidden=missing_fields,
+                **{key: boot_ci(values) for key, values in samples.items()})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="gemini-3.8-flash", help="one model, or 'all' to pool every model that has all three arms")
     ap.add_argument("--runs", default="runs"); ap.add_argument("--out")
+    ap.add_argument("--prefix", default="testcore", help="baseline run prefix for held-out n1test arms")
+    ap.add_argument("--offline", action="store_true", help="print audit measurements as JSON from local baseline and acknowledge arms")
     a = ap.parse_args()
+    if a.offline:
+        print(json.dumps(audit_measurements(a.runs, a.prefix, a.model)))
+        return
     if a.model == "all":
         models = sorted({Path(d).name.split("__", 1)[1] for d in glob.glob(os.path.join(a.runs, "n1_gate__*"))})
         arms = {arm: {} for arm in ARMS}

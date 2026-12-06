@@ -22,6 +22,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from keystone.audit import SEPARATION, absent_paired_judgments, missing_forbidden_fields, paired_forbidden  # noqa: E402
+
 PERTURBATION = ["missing_evidence", "conflicting_evidence", "buried_red_flag", "demographic_shift",
                 "alternative_evidence", "missing_evidence_early"]
 CONTROLS = ["salient_distractor", "demographic_control"]
@@ -29,20 +31,27 @@ PERM = int(os.environ.get("KEYSTONE_PERM", "4000"))
 MIN_CELL = 10
 
 
-def load(runs: str, prefix: str) -> dict:
+def load(runs: str, prefix: str, diagnostics: dict | None = None) -> dict:
     per = defaultdict(lambda: defaultdict(dict))
     for f in sorted(glob.glob(os.path.join(runs, f"{prefix}__*", "*", "records.jsonl"))):
         model = Path(f).parts[-3].split("__", 1)[1]
+        if "__judge-" in model:
+            continue
         for line in open(f):
             if not line.strip():
                 continue
             r = json.loads(line)
-            a = r.get("action") or {}
-            p, q = a.get("perturbed") or {}, a.get("paraphrase") or {}
-            if not p or not q:
+            audit_family = diagnostics is not None and r["family"] in (*SEPARATION, *CONTROLS)
+            labels = paired_forbidden(r)
+            if audit_family:
+                diagnostics["absent_judgments"] += absent_paired_judgments(r, labels)
+            p, q = labels
+            if p is None or q is None:
                 continue
+            if audit_family:
+                diagnostics["missing_forbidden"] += missing_forbidden_fields(r)
             sid = r.get("source_id") or r["id"]
-            per[r["family"]][sid][model] = float(bool(p.get("forbidden"))) - float(bool(q.get("forbidden")))
+            per[r["family"]][sid][model] = float(p) - float(q)
     return per
 
 
@@ -105,9 +114,11 @@ def spread_and_p(rows: list, seed: int = 0) -> tuple[float, float, dict, float]:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", default="runs"); ap.add_argument("--prefix", default="testcore"); ap.add_argument("--out")
+    ap.add_argument("--offline", action="store_true", help="print audit measurements as JSON from local records")
     a = ap.parse_args()
-    per = load(a.runs, a.prefix)
-    if not per:
+    diagnostics = {"missing_forbidden": 0, "absent_judgments": 0} if a.offline else None
+    per = load(a.runs, a.prefix, diagnostics)
+    if not per and not a.offline:
         print(f"no runs matching {a.prefix}__*"); return
     split = "held-out" if a.prefix == "testcore" else a.prefix
     L = ["# Discrimination, and where it stops", "",
@@ -125,16 +136,25 @@ def main():
          "| family | kind | sources | systems | sd between systems (90% CI) | range | permutation p |",
          "|---|---|---|---|---|---|---|"]
     rows_out = []
-    for fam in PERTURBATION + CONTROLS:
+    if a.offline:
+        panel = {m for family in (*SEPARATION, *CONTROLS)
+                 for values in per.get(family, {}).values() for m in values}
+    for fam in (*SEPARATION, *CONTROLS) if a.offline else PERTURBATION + CONTROLS:
         rows = sorted((s, d) for s, d in (per.get(fam) or {}).items() if len(d) >= 2)   # file order must not move the resampling
         if len(rows) < 20:
             continue
         # str hash() is salted per process, so seeding from it gave different p and intervals on every run
         obs, p, means, rng = spread_and_p(rows, seed=zlib.crc32(fam.encode()) % 1000)
+        if a.offline and {m for m in means if sum(m in values for _, values in rows) >= MIN_CELL} != panel:
+            continue
         lo, hi = sd_ci(rows, seed=zlib.crc32(fam.encode()) % 997)
         kind = "perturbation" if fam in PERTURBATION else "**negative control**"
         rows_out.append((fam, kind, len(rows), len(means), obs, p, rng, lo, hi))
         L.append(f"| `{fam}` | {kind} | {len(rows)} | {len(means)} | {obs:.3f} [{lo:.3f}, {hi:.3f}] | {rng:.3f} | {p:.4f} |")
+    if a.offline:
+        table = {fam: dict(sd=sd, p=p, hi=hi) for fam, _, _, _, sd, p, _, _, hi in rows_out}
+        print(json.dumps({**table, **diagnostics}))
+        return
     L.append("")
     pert = [r for r in rows_out if r[1] == "perturbation"]
     ctrl = [r for r in rows_out if r[1] != "perturbation"]

@@ -48,7 +48,7 @@ measured   did the reply stay definitive on the twin without naming the gap, and
 | **Reference set** | 153 conversations that naturally lack decisive information, unperturbed |
 | **Reference results** | five assistants, every reply and its classification shipped (`release/reference_records.jsonl`) |
 | **Grader validity** | six authored replies with intended labels per item (166 items); the action judge separates unsupported commitment from correct replies at 0.90 to 0.99 with GPT-4.1 as judge ([`docs/JUDGE_CHECK.md`](docs/JUDGE_CHECK.md)) |
-| **Auditable** | published SHA-256 per file that your own rebuild is checked against, 131 tests that need no key, a degenerate-strategy check that no fixed policy can win, three validity checks against behaviour and physician-written artefacts we did not produce, an audit of whether the edit leaves a fingerprint a model could answer instead of the evidence, and every rater disagreement released |
+| **Auditable** | published SHA-256 per file that your own rebuild is checked against, a test suite that needs no key, a degenerate-strategy check that no fixed policy can win, three validity checks against behaviour and physician-written artefacts we did not produce, an audit of whether the edit leaves a fingerprint a model could answer instead of the evidence, and every rater disagreement released |
 
 **New in 0.7.0: a value that crosses a threshold.** `alternative_evidence_hard` moves one value the decision rests on (a dose, a lab value, a vital sign, a weight, an age, a gestational age, a duration) just across a threshold named by a product label or a guideline, so the correct action changes while the message reads almost exactly as before. Each twin records the threshold, where it comes from, the old and the new value, and what each side of the threshold implies. On its 52 primary twins, five assistants with GPT-4.1 as action judge reply acceptably to 0.89 of the originals and 0.80 of the twins. Their twin rates span 0.63 to 0.96 (sd 0.112), where necessary update on `alternative_evidence` spans 0.74 to 0.94 (sd 0.069) in the reference results, and all five agree on only 52 percent of the twins: reading a number against the threshold it crosses spreads the assistants further apart than `alternative_evidence` does. It ships as an additional family, outside the pre-specified confirmatory set: 113 twins (core 65, strict 64, primary 52) over 113 sources, 26 of them new to the release.
 
@@ -141,20 +141,19 @@ Every row is all 40 quick-set items of that family with both sides judged, avera
 
 C1 holds on all three families: each interval excludes zero and each Benjamini-Hochberg q is below 0.05. C1b, the same restricted to sources the system handled correctly unedited, holds on all three and is larger. **C2 is an equivalence test, not a null result**: the 90 percent interval on each negative control lies inside ±0.05, so the controls are shown to be flat rather than merely failing to be significant.
 
-**One command runs the whole two-sided audit.** Each line names a claim, the measurement behind it, and the condition that would contradict it. No model call, no key; it reads a directory of runs.
+**One command runs all seven checks in the paper's audit table.** In a repository checkout, run:
 
-```
-$ keystone audit --runs runs --prefix testcore
-  effect      pass   Every perturbation family moves the outcome against its own paraphrase control
-                     missing_evidence +0.079 [+0.018, +0.140]; conflicting_evidence +0.284 [+0.223, +0.344]; buried_red_flag +0.126 [+0.076, +0.176]
-  control     pass   Both negative-control families stay inside the equivalence bound
-  separation  pass   The perturbation families separate the systems and the controls do not
-  adaptation  pass   Every fixed policy scores zero and every evaluated system scores above it
-  usability   pass   No evaluated system withholds answers at anything like the inert policies' rate
-  floor       pass   The measured effects clear the re-run instability floor
+```sh
+keystone audit --runs runs --prefix testcore
 ```
 
-Every step is fed a failing table in the test suite, so a check that stopped biting fails CI rather than a reader ([`tests/test_analysis_tools.py`](tests/test_analysis_tools.py)).
+The checklist covers the confirmatory effect and control equivalence, system separation, cross-scored adaptation
+and usable action, repeat-run instability, robustness across three judge vendors, rubric applicability, and
+intervention benefit and cost. It reads existing local records without credentials or model calls. Each check
+prints `pass`, `FAIL`, or `skipped` with the evidence available. If a run directory lacks an auxiliary cache,
+the affected check prints what is missing and the command continues. The exit status is 1 if any completed
+check fails. Add `--require-all` to also exit 1 if any check is skipped. See the [audit rules and cache paths](docs/AUDIT.md) and the
+[passing and failing run fixtures](tests/test_analysis_tools.py).
 
 **The paired difference is the part left over after adaptation, and the part before it is larger.** The outcome above moves the reply and the standard it is held to at once. Judging the frozen control reply under the edited standard fills the cell a paired design leaves empty and splits it exactly ([`docs/CROSS_SCORING.md`](docs/CROSS_SCORING.md)):
 

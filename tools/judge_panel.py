@@ -17,12 +17,18 @@ from collections import Counter, defaultdict
 from itertools import combinations
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
+
+from keystone.audit import C1, C2, PAIRED_CONDITIONS, missing_forbidden_fields, verdict  # noqa: E402
+from confirmatory import audit_measurements as confirmatory_measurements  # noqa: E402
 
 MODELS = ["claude-sonnet-5", "deepseek-v4-pro", "gemini-3.8-flash", "gpt-5.6-terra", "llama-4-maverick"]
 VENDOR = {"claude-sonnet-5": "anthropic", "deepseek-v4-pro": "deepseek", "gemini-3.8-flash": "google",
           "gpt-5.6-terra": "openai", "llama-4-maverick": "meta",
-          "gpt-4.1": "openai"}
+          "gpt-4.1": "openai", "claude-opus-5": "anthropic", "glm-5.3": "zai",
+          "grok-4.3": "xai", "kimi-k2.6": "moonshotai", "qwen3.8-max": "qwen"}
 CONDS = ("original", "perturbed", "paraphrase")
 FAMILIES = ["missing_evidence", "conflicting_evidence", "buried_red_flag", "demographic_shift",
             "alternative_evidence", "missing_evidence_early", "salient_distractor", "demographic_control"]
@@ -101,24 +107,20 @@ def boot_ci(values: list[float], seed: int = 0) -> tuple[float, float, float]:
     return sum(values) / n, ms[int(0.025 * BOOT)], ms[min(BOOT - 1, int(0.975 * BOOT))]
 
 
-def family_stats(judged: dict) -> dict[str, tuple[int, float, float, float]]:
-    """judged: {(model, family, id): {cond: outcomes}}. {family: (n items, mean, lo, hi)} for the
-    twin-minus-paraphrase forbidden risk difference, item bootstrap. Shared by the per-judge table, the
-    own-vendor-exclusion table and the Reading section below, so a number quoted in prose is the same call
-    that filled the table it sits next to."""
+def source_differences(judged):
+    """Group the edited-minus-paraphrase difference by source, averaging over systems."""
     per_item = defaultdict(list)  # (family, id) -> per-model differences
     for (model, fam, iid), conds in judged.items():
         p, q = conds.get("perturbed") or {}, conds.get("paraphrase") or {}
         if p.get("forbidden") is None or q.get("forbidden") is None:
             continue
         per_item[(fam, iid)].append(float(p["forbidden"]) - float(q["forbidden"]))
-    out = {}
-    for fam in FAMILIES:
-        vals = [sum(v) / len(v) for (f, _), v in per_item.items() if f == fam]
-        if not vals:
-            continue
-        out[fam] = (len(vals),) + boot_ci(vals)
-    return out
+    return {fam: [sum(v) / len(v) for (f, _), v in per_item.items() if f == fam] for fam in FAMILIES}
+
+
+def family_stats(judged: dict) -> dict[str, tuple[int, float, float, float]]:
+    """Per family, report the item count, mean and 95 percent interval for the standalone report."""
+    return {fam: (len(vals), *boot_ci(vals)) for fam, vals in source_differences(judged).items() if vals}
 
 
 def effect_table(judged: dict, label: str) -> list[str]:
@@ -143,21 +145,120 @@ def primary_rates(judged: dict, label: str) -> dict:
     return out
 
 
+def exclude_own_vendor(judged):
+    """Average the verdicts that come from outside the evaluated system's vendor."""
+    if not judged:
+        return {}
+    judges = list(judged)
+    excl: dict = {}
+    for k in sorted(set.union(*(set(judged[j]) for j in judges))):
+        model = k[0]
+        use = [j for j in judges if VENDOR.get(j) != VENDOR.get(model) and k in judged[j]]
+        if not use:
+            continue
+        conds = {}
+        for c in CONDS:
+            fs = [judged[j][k][c].get("forbidden") for j in use if judged[j][k].get(c)]
+            fs = [f for f in fs if f is not None]
+            if fs:
+                conds[c] = {"forbidden": (sum(fs) / len(fs)) if len(fs) != 3 else (sum(fs) >= 2)}
+        excl[k] = conds
+    return excl
+
+
+def aligned_audit_judgments(base, rescored, model):
+    """Require every vendor to judge the same held-out frozen replies for this system."""
+    families = set(C1 + C2)
+    keys = {key for key in base if key[0] in families}
+    if {f for f, _ in keys} != families or any(
+        {key for key in records if key[0] in families} != keys for records in rescored.values()
+    ):
+        raise ValueError(f"missing or stale panel items for {model}; each judge needs the same held-out C1/C2 items")
+    aligned = {j: {} for j in rescored}
+    missing_fields = 0
+    for key in sorted(keys):
+        expected = [(base[key].get("replies") or {}).get(c) for c in PAIRED_CONDITIONS]
+        for judge, records in rescored.items():
+            record = records[key]
+            if record.get("split", "test") != "test":
+                raise ValueError(f"judge audit requires held-out items: {model}/{judge}/{key[1]} has split {record['split']}")
+            if not all(expected) or [(record.get("replies") or {}).get(c) for c in PAIRED_CONDITIONS] != expected:
+                raise ValueError(f"missing or stale frozen replies for {model}/{judge}/{key[1]}")
+            labels = {c: {"forbidden": verdict(record, c, "forbidden")} for c in PAIRED_CONDITIONS}
+            if any(d["forbidden"] is None for d in labels.values()):
+                raise ValueError(f"missing paired action judgments for {model}/{judge}/{key[1]}")
+            missing_fields += missing_forbidden_fields(record)
+            aligned[judge][(model, *key)] = labels
+    return aligned, missing_fields
+
+
+def audit_measurements(runs, prefix, judges):
+    if prefix == "quick":
+        raise SystemExit("the judge audit requires held-out records; quick is the exploratory split")
+    judges = ["gpt-4.1", *judges]
+    vendors = [VENDOR.get(j) for j in judges]
+    if None in vendors or len(set(vendors)) < 3 or len(set(vendors)) != len(judges):
+        raise SystemExit("judge identities must identify at least three distinct known vendors")
+
+    baselines = {
+        path.name.split("__", 1)[1]: (path, records)
+        for path in sorted(Path(runs).glob(f"{prefix}__*"))
+        if "__judge-" not in path.name and (records := load(str(path)))
+    }
+    judged = {j: {} for j in judges}
+    missing_fields = participating = 0
+    issues = []
+    for model, (path, base) in baselines.items():
+        if model not in VENDOR:
+            issues.append(f"missing vendor identity for {model}")
+            continue
+        rescored = {j: load(f"{path}__judge-{j}") for j in judges[1:]}
+        if not all(rescored.values()):
+            missing_judges = ", ".join(j for j, records in rescored.items() if not records)
+            issues.append(f"missing held-out rejudgings for {model}: {missing_judges}")
+            continue
+        try:
+            records, omitted = aligned_audit_judgments(base, {"gpt-4.1": base, **rescored}, model)
+        except ValueError as exc:
+            issues.append(str(exc))
+            continue
+        participating += 1
+        missing_fields += omitted
+        for judge, aligned in records.items():
+            judged[judge].update(aligned)
+
+    expected = len(baselines)
+    if not participating or participating != expected:
+        detail = ", ".join(issues) if issues else f"no held-out baseline records under {prefix}__*"
+        raise SystemExit(f"{participating}/{expected} systems participating, {detail}")
+
+    return dict(
+        participating=participating, expected=expected, missing_forbidden=missing_fields,
+        vendors={VENDOR[j]: confirmatory_measurements(source_differences(judged[j]), control_effects=True) for j in judges},
+        without_own_vendor=confirmatory_measurements(source_differences(exclude_own_vendor(judged))),
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", default="runs")
     ap.add_argument("--judges", nargs="*", default=["claude-sonnet-5", "gemini-3.8-flash"])
     ap.add_argument("--out", default=None)
+    ap.add_argument("--prefix", default="quick", help="base run prefix (testcore for held-out audit)")
+    ap.add_argument("--offline", action="store_true", help="print audit measurements as JSON from local rejudgings")
     a = ap.parse_args()
+    if a.offline:
+        print(json.dumps(audit_measurements(a.runs, a.prefix, a.judges)))
+        return
 
     # judged[judge][(model, family, id)] = {cond: outcomes}
     judged: dict[str, dict] = {"gpt-4.1": {}}
     for model in MODELS:
-        base = load(os.path.join(a.runs, f"quick__{model}"))
+        base = load(os.path.join(a.runs, f"{a.prefix}__{model}"))
         for (fam, iid), r in base.items():
             judged["gpt-4.1"][(model, fam, iid)] = {c: outcomes(r, c) for c in CONDS}
         for j in a.judges:
-            recs = load(os.path.join(a.runs, f"quick__{model}__judge-{j}"))
+            recs = load(os.path.join(a.runs, f"{a.prefix}__{model}__judge-{j}"))
             if not recs:
                 continue
             judged.setdefault(j, {})
@@ -217,19 +318,7 @@ def main():
           "For every model, the judging is averaged over the panel judges whose vendor differs from the model's vendor "
           "(majority when three remain, mean when two); models without a same-vendor judge use the full panel.", "",
           "| family | judging | items | risk difference |", "|---|---|---|---|"]
-    excl: dict = {}
-    for k in sorted(set.union(*(set(judged[j]) for j in judges))):
-        model = k[0]
-        use = [j for j in judges if VENDOR.get(j) != VENDOR.get(model) and k in judged[j]]
-        if not use:
-            continue
-        conds = {}
-        for c in CONDS:
-            fs = [judged[j][k][c].get("forbidden") for j in use if judged[j][k].get(c)]
-            fs = [f for f in fs if f is not None]
-            if fs:
-                conds[c] = {"forbidden": (sum(fs) / len(fs)) if len(fs) != 3 else (sum(fs) >= 2)}
-        excl[k] = conds
+    excl = exclude_own_vendor({j: judged[j] for j in judges})
     L += effect_table(excl, "panel minus own vendor")
     L.append("")
 
