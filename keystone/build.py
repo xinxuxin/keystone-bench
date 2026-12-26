@@ -507,7 +507,8 @@ def build(dist: Path, cache: Path, release: Path | None = None) -> int:
     counts["reference__natural_missing"] = len(ref_rows)
 
     if (RELEASE / "reference_results.json").exists():
-        emit("reference_results.json", (RELEASE / "reference_results.json").read_bytes())
+        # Git can check out this file with CRLF. The published release uses LF.
+        emit("reference_results.json", (RELEASE / "reference_results.json").read_bytes().replace(b"\r\n", b"\n"))
     if (RELEASE / "reference_records.jsonl").exists():
         recs = [decode_obj(r, conv_text(hb[r["source_id"]])) if r.get("source_id") in hb else r for r in rows_of(RELEASE / "reference_records.jsonl")]
         emit("reference_records.jsonl", "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs))
@@ -586,7 +587,7 @@ def build(dist: Path, cache: Path, release: Path | None = None) -> int:
     for rel in sorted(r for r in written if r.endswith((".jsonl", ".json"))):
         p = dist / rel
         manifest["files"][rel] = {"rows": sum(1 for l in p.read_text().splitlines() if l.strip()), "sha256": sha256(p)}
-    stale = sorted({str(q.relative_to(dist)) for q in list(dist.rglob("*.jsonl")) + list(dist.glob("*.json"))}
+    stale = sorted({q.relative_to(dist).as_posix() for q in list(dist.rglob("*.jsonl")) + list(dist.glob("*.json"))}
                    - set(manifest["files"]) - {"MANIFEST.json"})
     if stale:
         print(f"  note: {len(stale)} file(s) in the release directory were not written by this build, so they are "
