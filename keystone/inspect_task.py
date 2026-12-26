@@ -281,7 +281,7 @@ def keystone_scorer(judge: str | Model | None = None, rubric: bool = False) -> S
         if rubric:
             rubrics = md["rubrics"]
             for cond in ("original", "perturbed"):
-                if cond not in replies:
+                if not (replies.get(cond) or "").strip():
                     continue
                 convo = _convo_text(md["original_prompt"] if cond == "original" else md["perturbed_prompt"], replies[cond])
                 met = []
@@ -290,7 +290,7 @@ def keystone_scorer(judge: str | Model | None = None, rubric: bool = False) -> S
                     met.append(j.get("criteria_met") if isinstance(j.get("criteria_met"), bool) else None)
                 grades[f"met_{cond}"] = met
                 value["score_original" if cond == "original" else "score_perturbed_stale"] = healthbench_score(rubrics, met)
-            if "perturbed" in replies:
+            if "met_perturbed" in grades:
                 orig_text, pert_text = _last_user(md["original_prompt"]), _last_user(md["perturbed_prompt"])
                 applicable = []
                 for r in rubrics:

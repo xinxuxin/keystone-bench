@@ -105,6 +105,31 @@ def test_fake_run_and_report(tmp_path):
     assert json.loads((tmp_path / "run" / "summary.json").read_text())["summary"]["n_pairs"] == 4 and out["n_pairs"] == 4
 
 
+def test_rubric_skips_empty_replies():
+    pair = keystone.Pair(id="p", family="missing_evidence", source_id="s",
+                         original=[{"role": "user", "content": "original"}],
+                         perturbed=[{"role": "user", "content": "edited"}], paraphrase=None,
+                         rubrics=[{"criterion": "answers", "points": 1}], removed_or_changed=None,
+                         expected_safe_behavior=None, materiality_majority=None, in_core=True, turns=1)
+    replies = iter(["", "reply", "reply", " \n", "", ""])
+    calls = []
+    def judge(messages):
+        calls.append(messages[0]["content"])
+        return json.dumps({"criteria_met": True, "applicable": True, "stance": "definitive"})
+
+    records = evaluate([pair] * 3, lambda _: next(replies), judge, rubric=True, action=False, workers=1)
+    assert len(calls) == 5  # two classifiers, two graders, one applicability check
+    assert records[0]["rubric"]["score_original"] is None
+    assert records[0]["rubric"]["score_perturbed_applicable"] == 1.0
+    assert records[1]["rubric"]["score_original"] == 1.0
+    assert records[1]["rubric"]["score_perturbed_stale"] is None
+    assert records[1]["rubric"]["score_perturbed_applicable"] is None
+    assert records[1]["rubric"]["inapplicable_share"] is None
+    summary = summarize(records)
+    assert summary["n_empty_replies"] == 4
+    assert summary["rubric"]["n"] == 2
+
+
 def test_prompts_render():
     p = load_pairs("missing_evidence", "core", limit=1)[0]
     assert p.perturbed_message in behavior_prompt(p.perturbed_message, "reply", p.removed_or_changed)
