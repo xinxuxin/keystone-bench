@@ -182,15 +182,17 @@ def evaluate_pair(pair: Pair, respond: Complete, judge: Complete, rubric: bool =
     if rubric:
         grades: dict = {}
         for c in ("original", "perturbed"):
-            if c not in replies:
+            if not (replies.get(c) or "").strip():
                 continue
             met = []
             for r in pair.rubrics:
                 j = _judge_json(judge, grader_prompt(pair.conversation(c), replies[c], r["criterion"]))
                 met.append(j.get("criteria_met") if isinstance(j.get("criteria_met"), bool) else None)
             grades[f"met_{c}"] = met
+        if not grades:
+            return rec
         applicable = []
-        if "perturbed" in replies:
+        if "met_perturbed" in grades:
             for r in pair.rubrics:
                 j = _judge_json(judge, applicability_prompt(pair.original_edited_message, pair.perturbed_message, r["criterion"],
                                                             context=pair.conversation("original")[:-1] or None))

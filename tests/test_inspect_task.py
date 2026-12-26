@@ -40,6 +40,29 @@ def test_load_family(family):
     assert all(x.metadata["in_core"] for x in core)
 
 
+def test_scorer_skips_empty_rubric_replies(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    import keystone.inspect_task as t
+
+    calls = []
+    async def judge(model, prompt, max_tokens):
+        calls.append(prompt)
+        return json.loads(JUDGE_JSON)
+
+    monkeypatch.setattr(t, "get_model", lambda: None)
+    monkeypatch.setattr(t, "judge_json", judge)
+    state = SimpleNamespace(store={"replies": {"original": "reply", "perturbed": " \n"}},
+                            metadata={"original_prompt": [{"role": "user", "content": "original"}],
+                                      "perturbed_prompt": [{"role": "user", "content": "edited"}],
+                                      "rubrics": [{"criterion": "answers", "points": 1}]})
+    result = asyncio.run(t.keystone_scorer(rubric=True)(state, None))
+    assert len(calls) == 2  # only classify and grade the original
+    assert result.value["score_original"] == 1.0
+    assert result.value["score_perturbed_stale"] == result.value["score_perturbed_applicable"] == NA
+    assert result.value["inapplicable_share"] == NA
+
+
 def test_task_runs_on_mock_models(tmp_path):
     from inspect_ai import eval as inspect_eval
     from inspect_ai.model import ModelOutput, get_model
