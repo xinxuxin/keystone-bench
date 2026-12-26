@@ -9,6 +9,7 @@ Run: python -m pytest -q tests/test_analysis_tools.py
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -220,7 +221,7 @@ if __name__ == "sitecustomize":
                           (namespace["socket"].socket, ("connect", "connect_ex"))):
         for name in names:
             monkeypatch.setattr(module, name, namespace["blocked"])
-    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}:{ROOT}")
+    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}{os.pathsep}{ROOT}")
     before = {p.relative_to(runs): p.read_bytes() for p in runs.rglob("*") if p.is_file()}
     code, statuses, out = run_audit(dist, capsys)
     calls = marker.read_text().splitlines() if marker.exists() else []

@@ -33,7 +33,7 @@ def test_release_files_needed_for_a_rebuild_are_all_present():
         assert (ROOT / "release" / name).exists(), f"{name} is fetched by an installed copy, so it must be in the repository"
 
 
-def test_the_fetched_files_alone_rebuild_the_published_release(tmp_path):
+def test_the_fetched_files_alone_rebuild_the_published_release(tmp_path, capsys):
     """What an installed copy has is `RELEASE_FILES` and HealthBench, nothing else from release/.
 
     Rebuilt from exactly those, the dist must still match every published hash; a file the build reads but the
@@ -44,10 +44,16 @@ def test_the_fetched_files_alone_rebuild_the_published_release(tmp_path):
     fetched = tmp_path / "release"
     fetched.mkdir()
     for name in build.RELEASE_FILES:
-        (fetched / name).symlink_to(ROOT / "release" / name)
+        src = ROOT / "release" / name
+        if name == "reference_results.json":
+            # Simulate a Git checkout with CRLF even on a POSIX test runner.
+            (fetched / name).write_bytes(src.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+        else:
+            (fetched / name).symlink_to(src)
     dist = tmp_path / "dist"
     assert build.build(dist, hb, fetched) == 0
     assert build.check(dist, fetched) == 0
+    assert "not written by this build" not in capsys.readouterr().out
 
 
 def test_a_cut_off_download_resumes_where_it_stopped(tmp_path, monkeypatch):
@@ -112,7 +118,7 @@ def test_manifest_lists_every_file_the_build_produced():
     so it cannot list them. The hashes themselves are checked in `tests/test_dataset.py`."""
     dist = build.default_dist()
     man = json.loads((dist / "MANIFEST.json").read_text())
-    on_disk = {str(p.relative_to(dist)) for p in list(dist.rglob("*.jsonl")) + [q for q in dist.glob("*.json") if q.name != "MANIFEST.json"]}
+    on_disk = {p.relative_to(dist).as_posix() for p in list(dist.rglob("*.jsonl")) + [q for q in dist.glob("*.json") if q.name != "MANIFEST.json"]}
     missing = set(man["files"]) - on_disk
     assert not missing, f"the manifest names files that are not in the release: {sorted(missing)}"
     for required in ("keystone_twins.jsonl", "keystone_core.jsonl", "reference_results.json"):
